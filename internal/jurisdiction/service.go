@@ -29,18 +29,17 @@ type ProposeInput struct{ IncidentID, LotID, FromOrgID, ToOrgID, ActorID, Reques
 func (s *Service) Propose(ctx context.Context, in ProposeInput) (domain.Transfer, error) {
 	now := s.Now().UTC()
 	item := domain.Transfer{ID: domain.NewID("tr"), IncidentID: in.IncidentID, LotID: in.LotID, FromOrgID: in.FromOrgID, ToOrgID: in.ToOrgID, Status: domain.TransferProposed, Version: 1, CreatedAt: now}
-	requestContext := context.Background()
-	err := s.DB.Tx(requestContext, func(tx *sql.Tx) error {
+	err := s.DB.Tx(ctx, func(tx *sql.Tx) error {
 		if in.FromOrgID == in.ToOrgID {
 			return domain.ErrValidation
 		}
-		if _, err := tx.ExecContext(requestContext, `INSERT INTO jurisdiction_transfers(id,incident_id,lot_id,from_org_id,to_org_id,status,version,created_at) VALUES(?,?,?,?,?,?,?,?)`, item.ID, item.IncidentID, sqlite.NullString(item.LotID), item.FromOrgID, item.ToOrgID, item.Status, item.Version, sqlite.FormatTime(now)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO jurisdiction_transfers(id,incident_id,lot_id,from_org_id,to_org_id,status,version,created_at) VALUES(?,?,?,?,?,?,?,?)`, item.ID, item.IncidentID, sqlite.NullString(item.LotID), item.FromOrgID, item.ToOrgID, item.Status, item.Version, sqlite.FormatTime(now)); err != nil {
 			return err
 		}
-		if err := s.Audit.Record(requestContext, tx, in.FromOrgID, in.ActorID, "transfer", item.ID, "propose", "success", in.RequestID, in); err != nil {
+		if err := s.Audit.Record(ctx, tx, in.FromOrgID, in.ActorID, "transfer", item.ID, "propose", "success", in.RequestID, in); err != nil {
 			return err
 		}
-		return s.Outbox.Enqueue(requestContext, tx, "transfer", item.ID, "jurisdiction.proposed", item)
+		return s.Outbox.Enqueue(ctx, tx, "transfer", item.ID, "jurisdiction.proposed", item)
 	})
 	if sqlite.IsConstraint(err) {
 		return domain.Transfer{}, domain.ErrConflict
