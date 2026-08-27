@@ -64,11 +64,13 @@ func (s *Service) Collect(ctx context.Context, in CollectInput) (domain.Sample, 
 
 func (s *Service) Seal(ctx context.Context, id, userID, orgID, requestID string) (domain.Sample, error) {
 	var sample domain.Sample
-	requestContext := context.Background()
-	err := s.DB.Tx(requestContext, func(tx *sql.Tx) error {
+	err := s.DB.Tx(ctx, func(tx *sql.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var status, collected string
 		var sealedNull sql.NullString
-		err := tx.QueryRowContext(requestContext, `SELECT lot_id,collected_by,status,evidence_uri,evidence_digest,version,collected_at,sealed_at FROM samples WHERE id=?`, id).Scan(&sample.LotID, &sample.CollectedBy, &status, &sample.EvidenceURI, &sample.EvidenceDigest, &sample.Version, &collected, &sealedNull)
+		err := tx.QueryRowContext(ctx, `SELECT lot_id,collected_by,status,evidence_uri,evidence_digest,version,collected_at,sealed_at FROM samples WHERE id=?`, id).Scan(&sample.LotID, &sample.CollectedBy, &status, &sample.EvidenceURI, &sample.EvidenceDigest, &sample.Version, &collected, &sealedNull)
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.ErrNotFound
 		}
@@ -82,8 +84,14 @@ func (s *Service) Seal(ctx context.Context, id, userID, orgID, requestID string)
 		if !sample.Status.CanMoveTo(domain.SampleSealed) {
 			return domain.ErrInvalidState
 		}
+		// Re-check the request after the read so a cancellation that arrived while the
+		// SELECT was in flight is honored before any mutation: the sample must stay
+		// collected when the seal request is no longer active.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		now := s.Now().UTC()
-		res, err := tx.ExecContext(requestContext, `UPDATE samples SET status='sealed',sealed_at=?,version=version+1 WHERE id=? AND version=?`, sqlite.FormatTime(now), id, sample.Version)
+		res, err := tx.ExecContext(ctx, `UPDATE samples SET status='sealed',sealed_at=?,version=version+1 WHERE id=? AND version=?`, sqlite.FormatTime(now), id, sample.Version)
 		if err != nil {
 			return err
 		}
@@ -94,10 +102,10 @@ func (s *Service) Seal(ctx context.Context, id, userID, orgID, requestID string)
 		sample.Status = domain.SampleSealed
 		sample.SealedAt = now
 		sample.Version++
-		if err := s.Audit.Record(requestContext, tx, orgID, userID, "sample", id, "seal", "success", requestID, map[string]string{"digest": sample.EvidenceDigest}); err != nil {
+		if err := s.Audit.Record(ctx, tx, orgID, userID, "sample", id, "seal", "success", requestID, map[string]string{"digest": sample.EvidenceDigest}); err != nil {
 			return err
 		}
-		return s.Outbox.Enqueue(requestContext, tx, "sample", id, "sample.sealed", sample)
+		return s.Outbox.Enqueue(ctx, tx, "sample", id, "sample.sealed", sample)
 	})
 	return sample, err
 }
